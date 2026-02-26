@@ -24,11 +24,24 @@ import kornia
 from plas import sort_with_plas
 import torch.nn.functional as F
 
+def fake_quantize(x, scale, num_bits):
+    qmin = -(2 ** (num_bits - 1))
+    qmax = (2 ** (num_bits - 1)) - 1
+    
+    x_scaled = x / scale
+    # The STE "Detach Trick" - Forward does rounding, Backward passes straight through
+    x_rounded = x_scaled + (torch.round(x_scaled) - x_scaled).detach()
+    x_clamped = torch.clamp(x_rounded, qmin, qmax)
+    
+    return x_clamped * scale
+
+
 def log_transform(x):
     return torch.sign(x) * torch.log1p(torch.abs(x))
 
 def inverse_log_transform(y):
-    assert y.max() < 20, "Probably mixed up linear and log values for xyz. These going in here are supposed to be quite small (log scale)"
+    if y.numel() > 0:  # Safeguard against wiped scenes
+        assert y.max() < 20, "Probably mixed up linear and log values for xyz. These going in here are supposed to be quite small (log scale)"
     return torch.sign(y) * (torch.expm1(torch.abs(y)))
 
 
@@ -77,6 +90,62 @@ class GaussianModel:
         self.disable_xyz_log_activation = disable_xyz_log_activation
         self.setup_functions()
 
+        #QAT Block Quantization Properties
+        self.block_size = 16
+        self.block_scales = None
+
+    def _init_block_scales(self, blocks_w):
+        new_scales = {}
+        #One scale map per attribute grouping
+        attrs = ['xyz', 'f_dc', 'f_rest', 'opacity', 'scaling', 'rotation']
+        for attr in attrs:
+            #Shape: [1, 1, blocks_w, blocks_w]
+            t = torch.ones((1, 1, blocks_w, blocks_w), device="cuda") * 0.01
+            new_scales[attr] = nn.Parameter(t.requires_grad_(True))
+        self.block_scales = new_scales
+
+        if self.optimizer is not None:
+            # Clean up old scale groups if grid resized
+            self.optimizer.param_groups = [g for g in self.optimizer.param_groups if not g["name"].startswith("scale_")]
+            for k, v in self.block_scales.items():
+                self.optimizer.add_param_group({'params': [v], 'lr': 0.001, "name": f"scale_{k}"})
+
+    def apply_block_quantization(self, attr_tensor, attr_name, num_bits=8):
+        # Safeguard: Bypass if scales aren't initialized or if we are mid-densification (not a grid)
+        if self.block_scales is None or not hasattr(self, 'grid_sidelen'):
+            return attr_tensor
+            
+        # Bypass if tensor size doesn't match the grid (mid-densification)
+        if attr_tensor.shape[0] != self.grid_sidelen ** 2:
+            return attr_tensor
+            
+        # Fast-exit if the scene is completely empty
+        if attr_tensor.numel() == 0:
+            return attr_tensor
+            
+        # Store original shape so we can restore it exactly (e.g., [N, 1, 3])
+        orig_shape = attr_tensor.shape
+        N = orig_shape[0]  # <--- Here is the missing N!
+        
+        # Flatten all feature dimensions so C_flat handles everything safely
+        flat_attr = attr_tensor.view(N, -1)
+        C_flat = flat_attr.shape[1]
+        
+        # Reshape to [1, C_flat, H, W] for interpolation
+        grid = flat_attr.view(self.grid_sidelen, self.grid_sidelen, C_flat).permute(2, 0, 1).unsqueeze(0)
+        
+        safe_scales = torch.clamp(self.block_scales[attr_name], min=1e-5)
+        # Upsample scales to grid resolution avoiding heavy scatter ops
+        expanded_scales = F.interpolate(safe_scales, size=(self.grid_sidelen, self.grid_sidelen), mode='nearest')
+        
+        quantized_grid = fake_quantize(grid, expanded_scales, num_bits)
+        
+        # Flatten back to [N, C_flat] for the rasterizer
+        quantized_flat = quantized_grid.squeeze(0).permute(1, 2, 0).reshape(N, C_flat)
+        
+        # Return in the exact original shape PyTorch expects
+        return quantized_flat.view(*orig_shape)
+
     def capture(self):
         return (
             self.active_sh_degree,
@@ -113,36 +182,39 @@ class GaussianModel:
 
     @property
     def get_scaling(self):
-        return self.scaling_activation(self._scaling)
+        activated = self.scaling_activation(self._scaling)
+        return self.apply_block_quantization(activated, 'scaling', num_bits=8)
 
     @property
     def get_rotation(self):
-        return self.rotation_activation(self._rotation)
+        activated = self.rotation_activation(self._rotation)
+        return self.apply_block_quantization(activated, 'rotation', num_bits=8)
 
     @property
     def get_xyz(self):
         activated = self.xyz_activation(self._xyz)
-        return activated
-
-    @property
-    def get_features(self):
-        features_dc = self._features_dc
-        if self.active_sh_degree == 0:
-            return features_dc
-        features_rest = self._features_rest
-        return torch.cat((features_dc, features_rest), dim=1)
+        return self.apply_block_quantization(activated, 'xyz', num_bits=14)
 
     @property
     def get_features_dc(self):
-        return self._features_dc
+        return self.apply_block_quantization(self._features_dc, 'f_dc', num_bits=8)
     
     @property
     def get_features_rest(self):
-        return self._features_rest
+        return self.apply_block_quantization(self._features_rest, 'f_rest', num_bits=5)
+
+    @property
+    def get_features(self):
+        features_dc = self.get_features_dc
+        if self.active_sh_degree == 0:
+            return features_dc
+        features_rest = self.get_features_rest
+        return torch.cat((features_dc, features_rest), dim=1)
 
     @property
     def get_opacity(self):
-        return self.opacity_activation(self._opacity)
+        activated = self.opacity_activation(self._opacity)
+        return self.apply_block_quantization(activated, 'opacity', num_bits=8)
 
     def get_attr_flat(self, attr_name):
         attr = getattr(self, f"_{attr_name}")
@@ -326,6 +398,10 @@ class GaussianModel:
     def _prune_optimizer(self, mask):
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
+            #
+            if group.get("name", "").startswith("scale_"):
+                continue
+            #    
             stored_state = self.optimizer.state.get(group['params'][0], None)
             if stored_state is not None:
                 stored_state["exp_avg"] = stored_state["exp_avg"][mask]
@@ -360,6 +436,10 @@ class GaussianModel:
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
+            #
+            if group.get("name", "").startswith("scale_"):
+                continue
+            #
             assert len(group["params"]) == 1
             extension_tensor = tensors_dict[group["name"]]
             stored_state = self.optimizer.state.get(group['params'][0], None)
@@ -490,20 +570,30 @@ class GaussianModel:
     def prune_to_square_shape(self, sort_by_opacity=True, verbose=True):
         num_gaussians = self._xyz.shape[0]
 
-        self.grid_sidelen = int(np.sqrt(num_gaussians))
-        num_removed = num_gaussians - self.grid_sidelen * self.grid_sidelen
+        # Enforce Mod-16 spatial dimensions for Block Quantization
+        max_w = int(np.sqrt(num_gaussians))
+        self.grid_sidelen = (max_w // self.block_size) * self.block_size
+        target_gaussians = self.grid_sidelen ** 2
+        
+        num_removed = num_gaussians - target_gaussians
 
         if verbose:
-            print(f"Removing {num_removed}/{num_gaussians} gaussians to fit the grid. ({100 * num_removed / num_gaussians:.4f}%)")
-        if self.grid_sidelen * self.grid_sidelen < num_gaussians:
+            print(f"Removing {num_removed}/{num_gaussians} gaussians to fit the {self.grid_sidelen}x{self.grid_sidelen} grid.")
+            
+        if target_gaussians < num_gaussians:
             if sort_by_opacity:
                 alpha = self.get_opacity[:, 0]
-                _, keep_indices = torch.topk(alpha, k=self.grid_sidelen * self.grid_sidelen)
+                _, keep_indices = torch.topk(alpha, k=target_gaussians)
             else:
                 shuffled_indices = torch.randperm(num_gaussians)
-                keep_indices = shuffled_indices[:self.grid_sidelen * self.grid_sidelen]
+                keep_indices = shuffled_indices[:target_gaussians]
             sorted_keep_indices = torch.sort(keep_indices)[0]
             self.prune_all_but_these_indices(sorted_keep_indices)
+
+        # Re-initialize or resize block scales for the new grid size
+        blocks_w = self.grid_sidelen // self.block_size
+        if self.block_scales is None or self.block_scales['xyz'].shape[-1] != blocks_w:
+            self._init_block_scales(blocks_w)
 
     @staticmethod
     def normalize(tensor):

@@ -23,7 +23,7 @@ from gaussian_renderer import render, network_gui
 from scene import Scene, GaussianModel
 
 from utils.general_utils import safe_state
-from utils.loss_utils import l1_loss, ssim
+from utils.loss_utils import l1_loss, ssim, l1_rate_loss
 from utils.image_utils import psnr
 from utils.wandb_utils import init_wandb, save_hist, wandb
 
@@ -147,8 +147,14 @@ def training(cfg):
         else:
             nb_loss = torch.tensor(0.0)
         # ----------------------
+        
+        # --- QAT Rate Proxy Loss ---
+        rate_loss = torch.tensor(0.0, device="cuda")
+        if gaussians.block_scales is not None:
+            lambda_rate = 0.01 # The tug-of-war is now active!
+            rate_loss = lambda_rate * l1_rate_loss(gaussians.block_scales)
 
-        loss += nb_loss
+        loss += nb_loss + rate_loss
         loss.backward()
 
         iter_end.record()
@@ -182,6 +188,7 @@ def training(cfg):
                         "loss/l1_loss": Ll1.item(),
                         "loss/total_loss": loss.item(),
                         "loss/nb_loss": nb_loss.item(),
+                        "loss/rate_loss": rate_loss.item(),
                         "iter_time": iter_start.elapsed_time(iter_end),
                         "num gaussians": len(gaussians.get_xyz),
                     },

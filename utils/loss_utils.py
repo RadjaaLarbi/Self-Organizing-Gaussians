@@ -62,3 +62,9 @@ def _ssim(img1, img2, window, window_size, channel, size_average=True):
     else:
         return ssim_map.mean(1).mean(1).mean(1)
 
+def l1_rate_loss(scale_dict):
+    """compute the L1 penalty for the block scales to encourage lower bitrate"""
+    loss=0.0
+    for scale_tensor in scale_dict.values():
+        loss += torch.abs(scale_tensor).mean()
+    return loss
